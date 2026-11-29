@@ -1,0 +1,3 @@
+Ein Mitarbeiter wählt in der App einen freien Zeitraum aus und bucht den Konferenzraum. Das System reserviert den Raum
+und sendet automatisch eine Einladung an alle Teilnehmer. Erscheint niemand innerhalb von 15 Minuten nach Terminbeginn,
+storniert der Raumsensor die Buchung automatisch und gibt den Raum wieder frei.
