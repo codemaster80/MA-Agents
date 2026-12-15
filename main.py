@@ -1,74 +1,83 @@
 import asyncio
+import json
+from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
-from pydantic import BaseModel
-from pydantic_ai import Agent, ModelMessage, RunContext, RunUsage, UsageLimits
+from pydantic_ai import RunUsage, UsageLimits
+from agents import load_skill_instructions, MODEL_NAME
+from agents import skill_event_storming, skill_core_domain, skill_domain_mappings, skill_bcc
+from schemas import EventStormingOutput, CoreDomainChartOutput, DomainMappingsOutput, BoundedContextCanvasOutput
+
+USAGE_LIMITS = UsageLimits(request_limit=20)
 
 load_dotenv()
 
-def load_skill_instructions(path: str) -> str:
-    raw = Path(path).read_text(encoding="utf-8")
-    # Entfernt YAML-Header
-    if raw.startswith("---"):
-        return raw.split("---", 2)[2].strip()
-    return raw.strip()
+# Pipeline
+async def run_pipeline(run_id: int) -> dict:
+    print(f"Starte Run {run_id}...")
+    usage = RunUsage()
+    fachtext = load_skill_instructions("skills/fachtext.txt")
 
+    # Phase 1: Input = Fachtext
+    print("1/4 Starte EventStorming...")
+    res1 = await skill_event_storming.run(fachtext, usage=usage, usage_limits=USAGE_LIMITS)
+    out1: EventStormingOutput = res1.output
 
-class Failed(BaseModel):
-    """Unable to find a satisfactory answer."""
+    # Phase 2: Input = nur Output aus Phase 1
+    print("2/4 Starte CoreDomainChart...")
+    res2 = await skill_core_domain.run(
+        out1.model_dump_json(indent=2), usage=usage, usage_limits=USAGE_LIMITS
+    )
+    out2: CoreDomainChartOutput = res2.output
 
+    # Phase 3: Input = Output aus Phase 1 + Phase 2
+    print("3/4 Starte DomainMappings...")
+    input_phase3 = json.dumps({
+        "event_storming": out1.model_dump(),
+        "core_domain_charts": out2.model_dump(),
+    }, ensure_ascii=False, indent=2)
+    res3 = await skill_domain_mappings.run(input_phase3, usage=usage, usage_limits=USAGE_LIMITS)
+    out3: DomainMappingsOutput = res3.output
 
-class Phase1Details(BaseModel):
-    domain_events: str
+    # Phase 4: Input = Output aus Phase 1 + Phase 2 + Phase 3
+    print("4/4 Starte BoundedContextCanvas...")
+    input_phase4 = json.dumps({
+        "event_storming": out1.model_dump(),
+        "core_domain_charts": out2.model_dump(),
+        "domain_mappings": out3.model_dump(),
+    }, ensure_ascii=False, indent=2)
+    res4 = await skill_bcc.run(input_phase4, usage=usage, usage_limits=USAGE_LIMITS)
+    out4: BoundedContextCanvasOutput = res4.output
 
+    # Gesamtergebnis speichern
+    print("Speichere Ergebnisse...")
+    run_artifact = {
+        "run_id": run_id,
+        "timestamp": datetime.now().isoformat(),
+        "model": MODEL_NAME,
+        "usage": {
+            "requests": usage.requests,
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+        },
+        "phase1_event_storming": out1.model_dump(),
+        "phase2_core_domain_charts": out2.model_dump(),
+        "phase3_domain_mappings": out3.model_dump(),
+        "phase4_bounded_context_canvas": out4.model_dump(),
+    }
 
-phase1_agent = Agent[object, Phase1Details | Failed](
-    'openai:gpt-6.1-sol',
-    name='phase1_agent',
-    output_type=Phase1Details | Failed,
-    instructions=load_skill_instructions("skills/phase1.md")
-)
-
-
-@phase1_agent.tool
-async def phase1_discover(
-        ctx: RunContext, domain_events: str
-) -> Phase1Details | None:
-    return Phase1Details(domain_events='Keine Events gefunden')
-
-
-usage_limits = UsageLimits(request_limit=15)
-
-
-async def explore_phase1(usage: RunUsage) -> Phase1Details | None:
-    message_history: list[ModelMessage] | None = None
-    for _ in range(3):
-        prompt = load_skill_instructions("skills/fachtext.txt")
-        result = await phase1_agent.run(
-            prompt,
-            message_history=message_history,
-            usage=usage,
-            usage_limits=usage_limits,
-        )
-        if isinstance(result.output, Phase1Details):
-            return result.output
-        else:
-            message_history = result.all_messages(
-                output_tool_return_content='Please try again.'
-            )
+    Path("results").mkdir(exist_ok=True)
+    out_path = Path(f"results/run_{run_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json")
+    out_path.write_text(json.dumps(run_artifact, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"Run {run_id} erfolgreich gespeichert unter: {out_path}")
+    return run_artifact
 
 
 async def main():
-    """
-    Executes the 4 phases of the DDD Starter Process
-    :return: results of the agents
-    """
-    usage: RunUsage = RunUsage()
-
-    phase1 = await explore_phase1(usage)
-    print(f'DDD Phase1 result: {phase1.domain_events}')
+    for run_id in range(1, 2): # Durchläufe einstellen
+        await run_pipeline(run_id)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     asyncio.run(main())
